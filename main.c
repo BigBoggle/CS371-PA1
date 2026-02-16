@@ -35,7 +35,9 @@ Please specify the group members here
 #include <unistd.h>
 
 #define MAX_EVENTS 64
-#define MESSAGE_SIZE 16 + 1 // NOTE: Ask about the null terminator
+// NOTE: The code wouldn't work properly without expanding this by 1 to account for the null terminator
+#define MESSAGE_SIZE 16 + 1
+
 #define DEFAULT_CLIENT_THREADS 4
 
 char *server_ip = "127.0.0.1";
@@ -91,7 +93,6 @@ void *client_thread_func(void *arg)
     struct timeval start_time, stop_time;
     long long rtt_us = 0;
 
-    // For loop the amount of requests?
     for (int i = 0; i < num_requests; i++)
     {
         gettimeofday(&start_time, NULL);
@@ -121,11 +122,11 @@ void *client_thread_func(void *arg)
 
         gettimeofday(&stop_time, NULL);
         // Convert the seconds measured into micro seconds for precision
-        data->total_rtt +=
-            (stop_time.tv_sec - start_time.tv_sec) * 1000000LL + (stop_time.tv_usec - start_time.tv_usec);
+        data->total_rtt += ((stop_time.tv_sec - start_time.tv_sec) * 1e6) + (stop_time.tv_usec - start_time.tv_usec);
     }
 
     close(data->socket_fd); // Close once all requests are sent
+
     double total_seconds = (double)data->total_rtt / 1000000.0;
     data->request_rate = data->total_messages / total_seconds;
 
@@ -149,6 +150,7 @@ void run_client()
     pthread_t threads[num_client_threads];
     client_thread_data_t thread_data[num_client_threads];
     struct sockaddr_in server_addr;
+    struct timeval start_time, end_time;
 
     // Set the socket address
     server_addr.sin_family = AF_INET;
@@ -168,6 +170,7 @@ void run_client()
 
     // Hint: use thread_data to save the created socket and epoll instance for
     // each thread You will pass the thread_data to pthread_create() as below
+    gettimeofday(&start_time, NULL);
 
     for (int i = 0; i < num_client_threads; i++)
     {
@@ -201,7 +204,6 @@ void run_client()
 
     long collective_rtt = 0;
     long collective_messages = 0;
-    float total_request_rate = 0;
 
     // Each thread finishes executing
     for (int i = 0; i < num_client_threads; i++)
@@ -216,23 +218,21 @@ void run_client()
         // Pull thread data after closing
         collective_rtt += thread_data[i].total_rtt;
         collective_messages += thread_data[i].total_messages;
-        total_request_rate += thread_data[i].request_rate;
 
+        printf("Messages sent: %ld\n", thread_data[i].total_messages);
         printf("Average RTT of thread %d: %lld us\n", i, thread_data[i].total_rtt / thread_data[i].total_messages);
         printf("Total Request Rate of thread %d: %0.0f messages/s\n", i, thread_data[i].request_rate);
     }
 
+    gettimeofday(&end_time, NULL);
+
+    double total_client_time = (end_time.tv_sec - start_time.tv_sec) + (end_time.tv_usec - start_time.tv_usec) / 1e6;
     printf("\n=== Performance of All Threads ===\n");
     printf("Average RTT of all threads: %ld us\n", collective_rtt / collective_messages);
-    printf("Total Request Rate:     %.2f msg/s\n", total_request_rate);
+    printf("Total Request Rate:     %.2f msg/s\n", collective_messages / total_client_time);
 
     // Aggregate the metrics of each thread
     // TODO:  Ask about per-thread rtt or collective rtt
-
-    /*    printf("Average RTT: %lld us\n", collective_rtt / collective_messages);
-        printf("Total Request Rate: %f messages/s\n",
-               thread_data[0].request_rate); // find how many messages per microsecond
-                */
 }
 
 void run_server()
@@ -256,14 +256,6 @@ void run_server()
         perror("ERROR: socket failed to init");
         exit(EXIT_FAILURE);
     }
-
-    /* Found out this wasn't needed.
-    if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR | SO_REUSEPORT, &opt, sizeof(opt)))
-    {
-        perror("ERROR: setsockopt");
-        exit(EXIT_FAILURE);
-    }
-    */
 
     // Create address struct to bind address to socket
     address.sin_family = AF_INET; // I assume this adapts the address to a standard format
@@ -295,8 +287,6 @@ void run_server()
         printf("Listening on port: %d\n", server_port);
     }
 
-    // store the fd of the client for later use
-
     // Create Epoll instance
     if ((epoll_fd = epoll_create1(0)) == -1)
     {
@@ -317,7 +307,6 @@ void run_server()
     /* Server's run-to-completion event loop */
     int num_events;
 
-    // Add client_fd to epoll_ctl
     printf("Server running.\n");
     while (1)
     {
@@ -327,6 +316,7 @@ void run_server()
          * or receive the message from clients and echo the message back
          */
 
+        // Add client_fd to epoll_ctl
         num_events = epoll_wait(epoll_fd, events, MAX_EVENTS, -1); // unlimited time to make connection
         if (num_events < 0)
         {
@@ -335,9 +325,9 @@ void run_server()
         }
         for (int i = 0; i < num_events; i++)
         {
+            // Accept connection and register it with the epoll instance
             if (events[i].data.fd == server_fd)
             {
-                // Accept connection and register it with the epoll instance
                 client_fd = accept(server_fd, (struct sockaddr *)&address, &address_length);
                 if (client_fd < 0)
                 {
@@ -362,15 +352,14 @@ void run_server()
                     printf("Server: Successfully added client_fd to epoll\n");
                 }
             }
+            // Receieve data from client
             else
             {
-                // Receieve data from client
                 char message_buf[MESSAGE_SIZE];
                 ssize_t data = recv(events[i].data.fd, message_buf, MESSAGE_SIZE, 0);
                 if (data > 0)
                 {
                     printf("Server: Client Message Receieved: %s \n", message_buf);
-                    // Am i missing something in this error handling?
                     if (send(events[i].data.fd, message_buf, data, 0) < 0)
                     {
                         perror("ERROR: Send to client failed");
